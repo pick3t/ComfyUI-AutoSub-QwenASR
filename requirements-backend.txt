@@ -1,0 +1,9 @@
+torch
+torchaudio
+demucs
+qwen-asr
+silero-vad
+soundfile
+rapidocr-onnxruntime
+accelerate
+modelscope

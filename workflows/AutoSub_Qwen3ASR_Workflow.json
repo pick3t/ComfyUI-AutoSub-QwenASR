@@ -1,0 +1,146 @@
+{
+  "id": "a7c9e210-4b8d-4f1e-9a23-8d1c5e7f2b03",
+  "revision": 0,
+  "last_node_id": 7,
+  "last_link_id": 6,
+  "nodes": [
+    {
+      "id": 6,
+      "type": "MarkdownNote",
+      "pos": [40, 40],
+      "size": [430, 520],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "使用说明（AutoSub Qwen3-ASR）",
+      "properties": {},
+      "widgets_values": [
+        "## 全自动高精度中文字幕工作流（AutoSub Qwen3-ASR）\n\n**模型目录（放入 ComfyUI `models/` 下即可自动下拉选择，无需端口监听）**：\n- **ASR / 对齐模型**：`models/asr/`（`Qwen3-ASR-1.7B`、`Qwen3-ForcedAligner-0.6B`）\n- **本地精校 LLM 模型**：`models/LLM/`（如 `Qwen3-14B-FP8`、`Qwen2.5-7B-Instruct`）\n\n**快速上手**：\n1. **节点 1**：下拉选择视频（或点上传按钮选本地文件），超大视频可直接在 `custom_video_path` 填本地路径免复制；\n2. **节点 2B（动态术语表）**：默认 `auto_if_empty`，留空 `manual_glossary` 时会自动抽帧跑本地离线 RapidOCR 提取新视频专属术语；\n3. **节点 4（精校开关）**：\n   - `local_model`（直接选 `models/LLM/` 里的本地模型精校，无需启服务端口）；\n   - `basic_clean_only`（零显存零延迟）；\n   - `openai_compatible_api`（可选，接外部 API）；\n4. **输出**（`ComfyUI/output/autosub/<视频名>/`）：`.zh.srt`、`.zh.ass`、`.zh.txt`、`.softsub.mp4`（无损内封软字幕）。"
+      ]
+    },
+    {
+      "id": 1,
+      "type": "AutoSubVideoInput",
+      "pos": [510, 40],
+      "size": [380, 260],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "links": [1, 5]},
+        {"name": "status_text", "type": "STRING", "links": null}
+      ],
+      "properties": {"Node name for S&R": "AutoSubVideoInput"}
+    },
+    {
+      "id": 2,
+      "type": "AutoSubVocalSepNorm",
+      "pos": [510, 340],
+      "size": [380, 170],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "link": 1}
+      ],
+      "outputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "links": [2]},
+        {"name": "status_text", "type": "STRING", "links": null}
+      ],
+      "properties": {"Node name for S&R": "AutoSubVocalSepNorm"}
+    },
+    {
+      "id": 7,
+      "type": "AutoSubGlossary",
+      "pos": [510, 550],
+      "size": [440, 380],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "link": 5}
+      ],
+      "outputs": [
+        {"name": "glossary_text", "type": "STRING", "links": [6]},
+        {"name": "status_text", "type": "STRING", "links": null}
+      ],
+      "properties": {"Node name for S&R": "AutoSubGlossary"}
+    },
+    {
+      "id": 3,
+      "type": "AutoSubQwen3ASR",
+      "pos": [990, 40],
+      "size": [420, 380],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "link": 2},
+        {"name": "glossary_in", "type": "STRING", "link": 6}
+      ],
+      "outputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "links": [3]},
+        {"name": "raw_transcript", "type": "STRING", "links": null},
+        {"name": "stats_text", "type": "STRING", "links": null}
+      ],
+      "properties": {"Node name for S&R": "AutoSubQwen3ASR"}
+    },
+    {
+      "id": 4,
+      "type": "AutoSubLLMProofread",
+      "pos": [1450, 40],
+      "size": [440, 410],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "link": 3}
+      ],
+      "outputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "links": [4]},
+        {"name": "proofread_text", "type": "STRING", "links": null}
+      ],
+      "properties": {"Node name for S&R": "AutoSubLLMProofread"}
+    },
+    {
+      "id": 5,
+      "type": "AutoSubBuildAndMux",
+      "pos": [1930, 40],
+      "size": [400, 210],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {"name": "job", "type": "AUTOSUB_JOB", "link": 4}
+      ],
+      "outputs": [
+        {"name": "srt_path", "type": "STRING", "links": null},
+        {"name": "ass_path", "type": "STRING", "links": null},
+        {"name": "txt_path", "type": "STRING", "links": null},
+        {"name": "mp4_path", "type": "STRING", "links": null},
+        {"name": "preview_text", "type": "STRING", "links": null}
+      ],
+      "properties": {"Node name for S&R": "AutoSubBuildAndMux"}
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "AUTOSUB_JOB"],
+    [2, 2, 0, 3, 0, "AUTOSUB_JOB"],
+    [3, 3, 0, 4, 0, "AUTOSUB_JOB"],
+    [4, 4, 0, 5, 0, "AUTOSUB_JOB"],
+    [5, 1, 0, 7, 0, "AUTOSUB_JOB"],
+    [6, 7, 0, 3, 1, "STRING"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.72,
+      "offset": [20, 40]
+    }
+  },
+  "version": 0.4
+}
