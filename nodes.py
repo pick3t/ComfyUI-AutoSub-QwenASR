@@ -18,6 +18,13 @@ try:
 except ImportError:
     folder_paths = None
 
+try:
+    from server import PromptServer
+    from aiohttp import web
+except ImportError:
+    PromptServer = None
+    web = None
+
 WSL_DISTRO = os.environ.get("AUTOSUB_WSL_DISTRO", "Ubuntu-24.04")
 WSL_PYTHON = os.environ.get("AUTOSUB_WSL_PYTHON", "/home/pick3t/Guitar/work_v2/.venv/bin/python")
 NODE_DIR = Path(__file__).resolve().parent
@@ -92,10 +99,8 @@ def _get_model_roots() -> list:
                 roots.append(Path(cp).parent)
         except Exception:
             pass
-    extra_dir = os.environ.get("AUTOSUB_MODELS_DIR", "").strip()
-    if extra_dir:
-        roots.append(Path(extra_dir))
-    elif is_windows():
+    # Also include ComfyUI Desktop shared models dir explicitly
+    if is_windows():
         roots.append(Path(r"D:\Comfy-Desktop\ComfyUI-Shared\models"))
     else:
         roots.append(Path("/mnt/d/Comfy-Desktop/ComfyUI-Shared/models"))
@@ -237,7 +242,9 @@ class AutoSubVideoInput:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "video": (_list_input_videos(), {"video_upload": True}),
+                "video": (_list_input_videos(), {
+                    "tooltip": "从 ComfyUI input/ 目录选择视频；超大视频请点下方 Browse Local Video 按钮直接选本地文件（不走 100MB 上传限制）",
+                }),
                 "output_subdir": ("STRING", {"default": "autosub", "multiline": False}),
                 "start_sec": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 86400.0, "step": 1.0}),
                 "duration_sec": ("FLOAT", {
@@ -250,7 +257,7 @@ class AutoSubVideoInput:
                 "custom_video_path": ("STRING", {
                     "default": "",
                     "multiline": False,
-                    "tooltip": "可选：留空则使用上面下拉选择的视频；填完整路径（如 D:\\xxx.mp4）可免复制直接读取超大视频",
+                    "tooltip": "点下方 Browse Local Video 按钮选择任意大小本地视频（2GB/20GB 无限制且不复制），留空则使用上面 input 下拉框",
                 }),
             },
         }
@@ -803,6 +810,56 @@ class AutoSubBuildAndMux:
             "ui": {"text": [summary]},
             "result": (srt_w, ass_w, txt_w, mp4_w, summary),
         }
+
+
+def _open_native_video_dialog() -> str:
+    """Open OS native file picker and return absolute file path (no upload, no size limit)."""
+    if is_windows():
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$owner = New-Object System.Windows.Forms.Form; "
+            "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+            "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$dlg.Title = 'Select Video / Audio File (No Size Limit)'; "
+            "$dlg.Filter = 'Video/Audio (*.mp4;*.mkv;*.mov;*.avi;*.webm;*.flv;*.m4v;*.ts;*.wav;*.mp3;*.m4a)|"
+            "*.mp4;*.mkv;*.mov;*.avi;*.webm;*.flv;*.m4v;*.ts;*.wav;*.mp3;*.m4a|All Files (*.*)|*.*'; "
+            "if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
+            "  Write-Output $dlg.FileName "
+            "}; $owner.Dispose()"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        p = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+        return p.stdout.strip()
+    else:
+        py_script = (
+            "import tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "p = filedialog.askopenfilename(title='Select Video / Audio File'); "
+            "print(p or '')"
+        )
+        p = subprocess.run([sys.executable, "-c", py_script], capture_output=True, text=True)
+        return p.stdout.strip()
+
+
+if PromptServer is not None and web is not None:
+    import asyncio
+
+    @PromptServer.instance.routes.post("/autosub/pick_video")
+    async def autosub_pick_video(request):
+        try:
+            chosen = await asyncio.to_thread(_open_native_video_dialog)
+            return web.json_response({"path": chosen})
+        except Exception as ex:
+            return web.json_response({"path": "", "error": str(ex)}, status=500)
 
 
 NODE_CLASS_MAPPINGS = {
