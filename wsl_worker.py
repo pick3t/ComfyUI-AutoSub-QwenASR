@@ -21,7 +21,7 @@ FAST_MODEL_CACHE = Path(os.environ.get("AUTOSUB_FAST_CACHE", str(Path.home() / "
 
 
 def _ensure_fast_local_model(model_path_str: str) -> str:
-    """Mirror /mnt/* model directories onto native WSL2 ext4 once so safetensors loads in ~3s instead of 6min."""
+    """Mirror /mnt/* model directories onto native WSL2 ext4 once so safetensors loads in ~6s instead of 6min."""
     if not model_path_str or os.environ.get("AUTOSUB_DISABLE_FAST_CACHE") == "1":
         return model_path_str
     p = Path(model_path_str)
@@ -88,6 +88,118 @@ def action_extract_audio(job):
     return {"wav_path": str(out_wav), "volume": measure_volume(out_wav)}
 
 
+def _separate_vocals_chunked(inp: Path, work_dir: Path, demucs_model: str, skip_cached: bool) -> Path:
+    """Run Demucs in 10-minute overlapped chunks so even 3-5 hour videos use < 2GB RAM and support resume."""
+    import numpy as np
+    import soundfile as sf
+
+    info = sf.info(str(inp))
+    sr = info.samplerate
+    total_frames = info.frames
+    dur_s = total_frames / sr
+
+    chunk_s = 600.0   # 10 minutes per chunk -> ~1.5GB peak RAM even for htdemucs_ft
+    pad_s = 4.0       # 4s overlap on each side, trimmed after separation for seamless boundaries
+
+    # Short audio (<= 12 min): single pass directly
+    if dur_s <= chunk_s + 120.0:
+        demucs_dir = work_dir / "demucs_out"
+        vocals_wav = demucs_dir / demucs_model / inp.stem / "vocals.wav"
+        if not (skip_cached and vocals_wav.exists() and vocals_wav.stat().st_size > 10000):
+            t0 = time.time()
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            run_cmd([
+                sys.executable, "-m", "demucs",
+                "-n", demucs_model,
+                "--two-stems=vocals",
+                "-d", "cuda",
+                "-o", str(demucs_dir),
+                str(inp),
+            ])
+            print(f"[AutoSub] Demucs done in {time.time() - t0:.1f}s", flush=True)
+        if not vocals_wav.exists():
+            raise FileNotFoundError(f"Demucs vocals not found: {vocals_wav}")
+        return vocals_wav
+
+    # Long audio (> 12 min): overlapped chunked separation with per-chunk resume cache
+    chunks_dir = work_dir / f"demucs_chunks_{demucs_model}"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    merged_vocals = chunks_dir / "vocals_merged.wav"
+    if skip_cached and merged_vocals.exists() and merged_vocals.stat().st_size > 10000:
+        print(f"[AutoSub] Using cached merged Demucs vocals: {merged_vocals}", flush=True)
+        return merged_vocals
+
+    chunk_frames = int(chunk_s * sr)
+    pad_frames = int(pad_s * sr)
+    n_chunks = (total_frames + chunk_frames - 1) // chunk_frames
+    print(f"[AutoSub] Long audio ({dur_s/60:.1f} min): running {demucs_model} in {n_chunks} chunks (10 min each, low-RAM mode)", flush=True)
+
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    trimmed_parts = []
+    t_all = time.time()
+
+    for ci in range(n_chunks):
+        core_s = ci * chunk_frames
+        core_e = min(total_frames, (ci + 1) * chunk_frames)
+        read_s = max(0, core_s - pad_frames)
+        read_e = min(total_frames, core_e + pad_frames)
+        trim_l = core_s - read_s
+        trim_len = core_e - core_s
+
+        part_trimmed = chunks_dir / f"part_{ci:03d}_vocals.wav"
+        if skip_cached and part_trimmed.exists() and part_trimmed.stat().st_size > 10000:
+            print(f"[AutoSub] Chunk {ci+1}/{n_chunks}: cached", flush=True)
+            trimmed_parts.append(part_trimmed)
+            continue
+
+        part_in = chunks_dir / f"part_{ci:03d}_in.wav"
+        data, _ = sf.read(str(inp), start=read_s, stop=read_e, dtype="float32", always_2d=True)
+        sf.write(str(part_in), data, sr, subtype="PCM_16")
+        del data
+
+        demucs_tmp = chunks_dir / "tmp_out"
+        t0 = time.time()
+        print(f"[AutoSub] Demucs chunk {ci+1}/{n_chunks} ({core_s/sr/60:.1f}-{core_e/sr/60:.1f} min)...", flush=True)
+        run_cmd([
+            sys.executable, "-m", "demucs",
+            "-n", demucs_model,
+            "--two-stems=vocals",
+            "-d", "cuda",
+            "-o", str(demucs_tmp),
+            str(part_in),
+        ])
+        raw_voc = demucs_tmp / demucs_model / part_in.stem / "vocals.wav"
+        if not raw_voc.exists():
+            raise FileNotFoundError(f"Missing chunk vocals: {raw_voc}")
+
+        vdata, vsr = sf.read(str(raw_voc), dtype="float32", always_2d=True)
+        sliced = vdata[trim_l:trim_l + trim_len]
+        sf.write(str(part_trimmed), sliced, vsr, subtype="PCM_16")
+        del vdata, sliced
+
+        # Clean temporary input & raw demucs chunk to keep disk tidy
+        try:
+            part_in.unlink(missing_ok=True)
+            import shutil
+            shutil.rmtree(demucs_tmp / demucs_model / part_in.stem, ignore_errors=True)
+        except Exception:
+            pass
+        print(f"[AutoSub] Chunk {ci+1}/{n_chunks} done in {time.time() - t0:.1f}s", flush=True)
+        trimmed_parts.append(part_trimmed)
+
+    # Concatenate all trimmed vocal chunks losslessly with ffmpeg
+    concat_list = chunks_dir / "concat.txt"
+    concat_lines = [f"file '{str(p).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in trimmed_parts]
+    concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+    run_cmd([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(concat_list),
+        "-c", "copy", str(merged_vocals),
+    ])
+    print(f"[AutoSub] All {n_chunks} Demucs chunks merged in {time.time() - t_all:.1f}s -> {merged_vocals}", flush=True)
+    return merged_vocals
+
+
 def action_vocal_sep_norm(job):
     inp = Path(job["input_wav"])
     work_dir = Path(job["work_dir"])
@@ -105,22 +217,7 @@ def action_vocal_sep_norm(job):
     src_for_norm = inp
     raw_vocals_vol = ""
     if enable_demucs:
-        demucs_dir = work_dir / "demucs_out"
-        vocals_wav = demucs_dir / demucs_model / inp.stem / "vocals.wav"
-        if not (skip_cached and vocals_wav.exists() and vocals_wav.stat().st_size > 10000):
-            t0 = time.time()
-            os.environ.setdefault("HF_HUB_OFFLINE", "1")
-            run_cmd([
-                sys.executable, "-m", "demucs",
-                "-n", demucs_model,
-                "--two-stems=vocals",
-                "-d", "cuda",
-                "-o", str(demucs_dir),
-                str(inp),
-            ])
-            print(f"[AutoSub] Demucs done in {time.time() - t0:.1f}s", flush=True)
-        if not vocals_wav.exists():
-            raise FileNotFoundError(f"Demucs vocals not found: {vocals_wav}")
+        vocals_wav = _separate_vocals_chunked(inp, work_dir, demucs_model, skip_cached)
         raw_vocals_vol = measure_volume(vocals_wav)
         src_for_norm = vocals_wav
 
@@ -676,7 +773,9 @@ def _clean_ocr_terms(lines_with_counts, max_terms=50):
             t = t.strip(" -:")
             if not t:
                 continue
-            # Skip dialogue/Q&A sentence fragments
+            # Skip dialogue/Q&A sentence fragments or ellipsized UI tab names (e.g. "GT...one")
+            if ".." in t or "…" in t:
+                continue
             if re.search(r"^(问|答|但|因为|所以|如果|就是)[:：]?", t) or re.search(r"[嘛呢吧吗]$", t) or "：" in t:
                 continue
             alnum = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff#b+\-]", "", t)
