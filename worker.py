@@ -1,55 +1,36 @@
-"""WSL2 GPU Worker for ComfyUI-AutoSub-QwenASR.
-Invoked via JSON job file so Windows/Unicode paths never suffer argv encoding issues.
+"""Pure Native Cross-Platform GPU Worker for ComfyUI-AutoSub-QwenASR (Windows / Linux / macOS).
+Invoked via JSON job file with UTF-8 encoding so Unicode/Chinese paths work reliably everywhere.
 Actions:
   - extract_audio: stream-extract audio slice from video with ffmpeg
-  - vocal_sep_norm: Demucs htdemucs vocal separation + highpass/compressor/loudnorm (-16 LUFS)
-  - transcribe: Silero VAD + Qwen3-ASR-1.7B + Qwen3-ForcedAligner-0.6B + Gap Audit recovery
-  - build_and_mux: build SRT/ASS/TXT from aligned chunks + lossless ffmpeg soft-sub MP4 mux
+  - vocal_sep_norm: 10-min overlapped chunked Demucs separation (low RAM + resume) + loudnorm (-16 LUFS)
+  - extract_glossary: adaptive keyframe sampling + dedup + offline RapidOCR or VLM contact sheets
+  - transcribe: Silero VAD + Qwen3-ASR + Qwen3-ForcedAligner + vocal-energy Gap Audit recovery
+  - local_llm_proofread: direct local HuggingFace/FP8 LLM inference from models/LLM/ (no server/port)
+  - build_and_mux: char-aligned SRT/ASS/TXT builder + lossless ffmpeg soft-sub MP4 mux
 """
 import argparse
 import difflib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 SR = 16000
-FAST_MODEL_CACHE = Path(os.environ.get("AUTOSUB_FAST_CACHE", str(Path.home() / ".cache" / "autosub_models")))
 
 
-def _ensure_fast_local_model(model_path_str: str) -> str:
-    """Mirror /mnt/* model directories onto native WSL2 ext4 once so safetensors loads in ~6s instead of 6min."""
-    if not model_path_str or os.environ.get("AUTOSUB_DISABLE_FAST_CACHE") == "1":
-        return model_path_str
-    p = Path(model_path_str)
-    if not str(p).startswith("/mnt/") or not p.is_dir():
-        return model_path_str
-    FAST_MODEL_CACHE.mkdir(parents=True, exist_ok=True)
-    dst = FAST_MODEL_CACHE / p.name
-    src_files = sorted(f for f in p.iterdir() if f.is_file())
-    # Check if already mirrored with matching filenames & sizes
-    if dst.is_dir():
-        ok = True
-        for sf in src_files:
-            df = dst / sf.name
-            if not df.exists() or df.stat().st_size != sf.stat().st_size:
-                ok = False
-                break
-        if ok and src_files:
-            return str(dst)
-    t0 = time.time()
-    print(f"[AutoSub] Caching {p.name} to fast WSL2 ext4 ({dst}) for 50x faster loading...", flush=True)
-    dst.mkdir(parents=True, exist_ok=True)
-    import shutil
-    for sf in src_files:
-        df = dst / sf.name
-        if not df.exists() or df.stat().st_size != sf.stat().st_size:
-            shutil.copy2(sf, df)
-    print(f"[AutoSub] Cached {p.name} in {time.time() - t0:.1f}s", flush=True)
-    return str(dst)
+def get_ffmpeg_exe() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
 
 
 def run_cmd(cmd):
@@ -59,11 +40,24 @@ def run_cmd(cmd):
 
 def measure_volume(wav_path):
     p = subprocess.run(
-        ["ffmpeg", "-v", "info", "-i", str(wav_path), "-af", "volumedetect", "-f", "null", "-"],
-        capture_output=True, text=True,
+        [get_ffmpeg_exe(), "-v", "info", "-i", str(wav_path), "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     vals = [l.strip() for l in p.stderr.splitlines() if "mean_volume" in l or "max_volume" in l]
     return " | ".join(vals)
+
+
+def _probe_duration(video_path: Path) -> float:
+    """Probe media duration using ffmpeg alone (zero ffprobe dependency)."""
+    p = subprocess.run(
+        [get_ffmpeg_exe(), "-i", str(video_path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr)
+    if m:
+        h, mn, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
+        return h * 3600.0 + mn * 60.0 + s
+    return 0.0
 
 
 def action_extract_audio(job):
@@ -78,7 +72,7 @@ def action_extract_audio(job):
         print(f"[AutoSub] Using cached extracted audio: {out_wav}", flush=True)
         return {"wav_path": str(out_wav), "volume": measure_volume(out_wav)}
 
-    cmd = ["ffmpeg", "-v", "error", "-y"]
+    cmd = [get_ffmpeg_exe(), "-v", "error", "-y"]
     if start_sec > 0:
         cmd += ["-ss", f"{start_sec:.3f}"]
     if duration_sec > 0:
@@ -90,7 +84,6 @@ def action_extract_audio(job):
 
 def _separate_vocals_chunked(inp: Path, work_dir: Path, demucs_model: str, skip_cached: bool) -> Path:
     """Run Demucs in 10-minute overlapped chunks so even 3-5 hour videos use < 2GB RAM and support resume."""
-    import numpy as np
     import soundfile as sf
 
     info = sf.info(str(inp))
@@ -98,16 +91,17 @@ def _separate_vocals_chunked(inp: Path, work_dir: Path, demucs_model: str, skip_
     total_frames = info.frames
     dur_s = total_frames / sr
 
-    chunk_s = 600.0   # 10 minutes per chunk -> ~1.5GB peak RAM even for htdemucs_ft
-    pad_s = 4.0       # 4s overlap on each side, trimmed after separation for seamless boundaries
+    chunk_s = 600.0   # 10 min per chunk -> < 2GB peak RAM even for htdemucs_ft
+    pad_s = 4.0       # 4s overlap on each side, trimmed cleanly after separation
 
-    # Short audio (<= 12 min): single pass directly
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    ffmpeg_exe = get_ffmpeg_exe()
+
     if dur_s <= chunk_s + 120.0:
         demucs_dir = work_dir / "demucs_out"
         vocals_wav = demucs_dir / demucs_model / inp.stem / "vocals.wav"
         if not (skip_cached and vocals_wav.exists() and vocals_wav.stat().st_size > 10000):
             t0 = time.time()
-            os.environ.setdefault("HF_HUB_OFFLINE", "1")
             run_cmd([
                 sys.executable, "-m", "demucs",
                 "-n", demucs_model,
@@ -121,7 +115,6 @@ def _separate_vocals_chunked(inp: Path, work_dir: Path, demucs_model: str, skip_
             raise FileNotFoundError(f"Demucs vocals not found: {vocals_wav}")
         return vocals_wav
 
-    # Long audio (> 12 min): overlapped chunked separation with per-chunk resume cache
     chunks_dir = work_dir / f"demucs_chunks_{demucs_model}"
     chunks_dir.mkdir(parents=True, exist_ok=True)
     merged_vocals = chunks_dir / "vocals_merged.wav"
@@ -134,7 +127,6 @@ def _separate_vocals_chunked(inp: Path, work_dir: Path, demucs_model: str, skip_
     n_chunks = (total_frames + chunk_frames - 1) // chunk_frames
     print(f"[AutoSub] Long audio ({dur_s/60:.1f} min): running {demucs_model} in {n_chunks} chunks (10 min each, low-RAM mode)", flush=True)
 
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
     trimmed_parts = []
     t_all = time.time()
 
@@ -177,22 +169,20 @@ def _separate_vocals_chunked(inp: Path, work_dir: Path, demucs_model: str, skip_
         sf.write(str(part_trimmed), sliced, vsr, subtype="PCM_16")
         del vdata, sliced
 
-        # Clean temporary input & raw demucs chunk to keep disk tidy
         try:
             part_in.unlink(missing_ok=True)
-            import shutil
             shutil.rmtree(demucs_tmp / demucs_model / part_in.stem, ignore_errors=True)
         except Exception:
             pass
         print(f"[AutoSub] Chunk {ci+1}/{n_chunks} done in {time.time() - t0:.1f}s", flush=True)
         trimmed_parts.append(part_trimmed)
 
-    # Concatenate all trimmed vocal chunks losslessly with ffmpeg
     concat_list = chunks_dir / "concat.txt"
-    concat_lines = [f"file '{str(p).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in trimmed_parts]
+    # Use forward slashes in ffmpeg concat file so Windows backslashes never get escaped
+    concat_lines = [f"file '{p.as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in trimmed_parts]
     concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
     run_cmd([
-        "ffmpeg", "-v", "error", "-y",
+        ffmpeg_exe, "-v", "error", "-y",
         "-f", "concat", "-safe", "0", "-i", str(concat_list),
         "-c", "copy", str(merged_vocals),
     ])
@@ -206,7 +196,7 @@ def action_vocal_sep_norm(job):
     work_dir.mkdir(parents=True, exist_ok=True)
     clean_16k = work_dir / "vocals_clean_16k.wav"
     enable_demucs = bool(job.get("enable_demucs", True))
-    demucs_model = job.get("demucs_model", "htdemucs")
+    demucs_model = job.get("demucs_model", "htdemucs_ft")
     target_lufs = float(job.get("target_lufs", -16.0))
     skip_cached = bool(job.get("skip_if_cached", True))
 
@@ -227,7 +217,7 @@ def action_vocal_sep_norm(job):
         f"loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11"
     )
     run_cmd([
-        "ffmpeg", "-v", "error", "-y",
+        get_ffmpeg_exe(), "-v", "error", "-y",
         "-i", str(src_for_norm),
         "-af", af,
         "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le",
@@ -402,10 +392,6 @@ def action_transcribe(job):
         chunks.extend(_split_long_span(audio, m["start"], m["end"], max_s=35.0))
     print(f"[AutoSub] VAD: {len(raw_spans)} spans ({raw_speech_s:.1f}s / {dur_s:.1f}s) -> {len(chunks)} chunks", flush=True)
 
-    asr_model = _ensure_fast_local_model(asr_model)
-    if use_aligner:
-        aligner_model = _ensure_fast_local_model(aligner_model)
-
     load_kw = dict(
         dtype=torch.bfloat16,
         device_map="cuda:0",
@@ -494,6 +480,250 @@ def action_transcribe(job):
     }
     out_json.write_text(json.dumps({"info": info, "chunks": all_chunks}, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"out_json": str(out_json), "info": info}
+
+
+# ---- Slide Glossary Extraction ----
+def _clean_ocr_terms(lines_with_counts, max_terms=50):
+    candidates = {}
+    for raw_line, freq in lines_with_counts.items():
+        parts = re.split(r"[·•|｜/／、，,;；？?！!]+", raw_line)
+        for p in parts:
+            t = p.replace("（", "(").replace("）", ")")
+            t = re.sub(r"\s+", " ", t).strip(" -:：[]【】'\".,!?！？")
+            if t.count("(") > t.count(")"):
+                t = t + ")" if re.search(r"\([A-Za-z0-9#b+\-]+$", t) else t.rstrip("(")
+            elif t.count(")") > t.count("("):
+                t = t.lstrip(")")
+            t = t.strip(" -:")
+            if not t:
+                continue
+            if ".." in t or "…" in t:
+                continue
+            if re.search(r"^(问|答|但|因为|所以|如果|就是)[:：]?", t) or re.search(r"[嘛呢吧吗]$", t) or "：" in t:
+                continue
+            alnum = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff#b+\-]", "", t)
+            if len(alnum) < 2:
+                continue
+            if re.fullmatch(r"[\d\s\-_.:/%]+", t):
+                continue
+            digits = sum(c.isdigit() for c in t)
+            if digits > 0 and digits / max(len(alnum), 1) > 0.65 and not re.search(r"[A-G](?:maj|min|m|dim|aug|sus|add)?\d", t):
+                continue
+            cjk = sum("\u4e00" <= c <= "\u9fff" for c in t)
+            if cjk > 10 or len(t) > 32:
+                continue
+            key = re.sub(r"\s+", "", t).lower()
+            if key not in candidates:
+                candidates[key] = [t, freq]
+            else:
+                candidates[key][1] += freq
+                cur = candidates[key][0]
+                if (" " in t and " " not in cur) or (any(c.islower() for c in t) and cur.isupper()):
+                    candidates[key][0] = t
+
+    def score(item):
+        term, freq = item
+        has_eng = bool(re.search(r"[A-Za-z]{2,}", term))
+        has_chord = bool(re.search(r"\b[A-G][b#]?(?:maj|min|m|dim|aug|sus|add)?\d", term))
+        return (freq * 2.0) + (2.5 if has_chord else 0.0) + (1.5 if has_eng else 0.0)
+
+    ranked = sorted(candidates.values(), key=score, reverse=True)
+    return [t for t, _ in ranked[:max_terms]]
+
+
+def action_extract_glossary(job):
+    import numpy as np
+    from PIL import Image
+
+    video = Path(job["video_path"])
+    work_dir = Path(job["work_dir"])
+    slides_dir = work_dir / "slides_auto"
+    slides_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = work_dir / "glossary_auto.json"
+
+    engine = job.get("engine", "local_ocr")
+    max_frames = int(job.get("max_frames", 24))
+    max_terms = int(job.get("max_terms", 50))
+    start_sec = float(job.get("start_sec", 0.0))
+    duration_sec = float(job.get("duration_sec", 0.0))
+    skip_cached = bool(job.get("skip_if_cached", True))
+
+    if skip_cached and cache_file.exists():
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if cached.get("engine") == engine and cached.get("max_frames") == max_frames:
+            print(f"[AutoSub] Using cached auto glossary ({len(cached.get('terms', []))} terms)", flush=True)
+            return cached
+
+    total_dur = _probe_duration(video)
+    span = duration_sec if duration_sec > 0 else max(total_dur - start_sec, 10.0)
+    n_samples = max(4, min(max_frames, int(span / 10) + 1))
+    times = [start_sec + span * (i + 0.5) / n_samples for i in range(n_samples)]
+    ffmpeg_exe = get_ffmpeg_exe()
+
+    t0 = time.time()
+    frame_paths = []
+    for idx, ts in enumerate(times):
+        out_jpg = slides_dir / f"kf_{idx:03d}.jpg"
+        subprocess.run(
+            [ffmpeg_exe, "-v", "error", "-y", "-ss", f"{ts:.2f}", "-i", str(video),
+             "-vframes", "1", "-vf", "scale=1280:-1", "-q:v", "4", str(out_jpg)],
+            check=False,
+        )
+        if out_jpg.exists() and out_jpg.stat().st_size > 1000:
+            frame_paths.append(out_jpg)
+
+    kept, vecs = [], []
+    for fp in frame_paths:
+        img = Image.open(fp).convert("L")
+        w, h = img.size
+        crop = img.crop((0, 0, w, int(h * 0.75))).resize((64, 36))
+        v = np.asarray(crop, dtype=np.float32)
+        if not vecs or min(float(np.mean(np.abs(v - pv))) for pv in vecs) > 8.0:
+            kept.append(fp)
+            vecs.append(v)
+
+    print(f"[AutoSub] Sampled {len(frame_paths)} frames -> {len(kept)} unique slides ({time.time() - t0:.1f}s)", flush=True)
+
+    terms, sheet_paths = [], []
+    if engine == "local_ocr":
+        from rapidocr_onnxruntime import RapidOCR
+        ocr = RapidOCR()
+        counts = {}
+        for fp in kept:
+            # Read via PIL->numpy so Windows Unicode paths never fail in cv2.imread
+            img_rgb = np.asarray(Image.open(fp).convert("RGB"))
+            res, _ = ocr(img_rgb)
+            if not res:
+                continue
+            seen = set()
+            for item in res:
+                text = str(item[1]).strip()
+                conf = float(item[2]) if len(item) > 2 else 1.0
+                if conf < 0.72 or not text or text in seen:
+                    continue
+                counts[text] = counts.get(text, 0) + 1
+                seen.add(text)
+        terms = _clean_ocr_terms(counts, max_terms=max_terms)
+        print(f"[AutoSub] RapidOCR extracted {len(terms)} terms in {time.time() - t0:.1f}s", flush=True)
+    else:
+        per_sheet = 9
+        for si in range(0, len(kept), per_sheet):
+            batch = kept[si:si + per_sheet]
+            cols, rows = 3, (len(batch) + 2) // 3
+            tw, th = 640, 360
+            canvas = Image.new("RGB", (cols * tw, rows * th), (0, 0, 0))
+            for k, fp in enumerate(batch):
+                im = Image.open(fp).convert("RGB").resize((tw, th))
+                canvas.paste(im, ((k % cols) * tw, (k // cols) * th))
+            sp = slides_dir / f"vlm_sheet_{si // per_sheet + 1}.jpg"
+            canvas.save(sp, quality=85)
+            sheet_paths.append(str(sp))
+
+    out = {
+        "engine": engine,
+        "max_frames": max_frames,
+        "sampled_frames": len(frame_paths),
+        "unique_slides": len(kept),
+        "terms": terms,
+        "glossary": ", ".join(terms),
+        "sheet_paths": sheet_paths,
+    }
+    cache_file.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
+
+
+# ---- Direct Local LLM Proofread (No Server / No Port) ----
+def _basic_clean_worker(text: str, glossary: str) -> str:
+    t = text.strip()
+    t = re.sub(r"\bO\s+K\b", "OK", t, flags=re.I)
+    t = re.sub(r"([你我他它就这那是在的啊嗯呃])\1{2,}", r"\1", t)
+    terms = [w.strip() for w in re.split(r"[,，\n]+", glossary or "") if w.strip()]
+    eng_terms = sorted({w for w in terms if re.search(r"[A-Za-z]", w) and len(w) >= 3}, key=len, reverse=True)
+    for term in eng_terms:
+        pat = re.compile(r"(?<![A-Za-z])" + re.escape(term) + r"(?![A-Za-z])", re.I)
+        t = pat.sub(term, t)
+    t = re.sub(r"\s+([，。！？；：、])", r"\1", t)
+    t = re.sub(r"([，。！？；：、])\s+(?=[\u4e00-\u9fff])", r"\1", t)
+    return t.strip()
+
+
+def action_local_llm_proofread(job):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    model_path = Path(job["model_path"])
+    if not model_path.exists():
+        raise FileNotFoundError(f"Local LLM model not found: {model_path}")
+
+    raw_data = json.loads(Path(job["raw_json"]).read_text(encoding="utf-8"))
+    out_json = Path(job["out_json"])
+    glossary = job.get("glossary", "")
+    system_prompt = job.get("system_prompt", "")
+    batch_chunks = int(job.get("batch_chunks", 10))
+    chunks = [dict(c) for c in raw_data["chunks"]]
+
+    t0 = time.time()
+    print(f"[AutoSub] Loading local LLM from {model_path} ...", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(model_path), trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        str(model_path),
+        dtype="auto",
+        device_map="auto",
+        trust_remote_code=True,
+    )
+    model.eval()
+    print(f"[AutoSub] Local LLM loaded in {time.time() - t0:.1f}s", flush=True)
+
+    for i in range(0, len(chunks), batch_chunks):
+        sub = chunks[i:i + batch_chunks]
+        req_map = {str(i + k): c["text"] for k, c in enumerate(sub)}
+        user_msg = f"【领域术语表】\n{glossary}\n\n【待校对 JSON】\n{json.dumps(req_map, ensure_ascii=False, indent=2)}"
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_msg},
+        ]
+        try:
+            try:
+                prompt_text = tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+                )
+            except TypeError:
+                prompt_text = tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
+            inputs = tokenizer([prompt_text], return_tensors="pt").to(model.device)
+            with torch.inference_mode():
+                gen_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=2048,
+                    do_sample=False,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+            new_tokens = gen_ids[0][inputs["input_ids"].shape[1]:]
+            content = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.S)
+            m2 = re.search(r"\{.*\}", content, re.S)
+            json_str = m.group(1) if m else (m2.group(0) if m2 else content)
+            fixed_map = json.loads(json_str)
+            for k, c in enumerate(sub):
+                c["raw_text"] = c["text"]
+                cand = fixed_map.get(str(i + k))
+                c["text"] = cand.strip() if isinstance(cand, str) and cand.strip() else _basic_clean_worker(c["text"], glossary)
+            print(f"[AutoSub] Local LLM proofread {min(i + batch_chunks, len(chunks))}/{len(chunks)}", flush=True)
+        except Exception as ex:
+            print(f"[AutoSub] WARNING: Local LLM batch {i} failed ({ex}), falling back to basic_clean", flush=True)
+            for c in sub:
+                c["raw_text"] = c["text"]
+                c["text"] = _basic_clean_worker(c["text"], glossary)
+
+    del model
+    torch.cuda.empty_cache()
+
+    out_data = {"info": dict(raw_data.get("info", {}), proofread_mode=f"local_model:{model_path.name}"), "chunks": chunks}
+    out_json.write_text(json.dumps(out_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"out_json": str(out_json), "chunks": len(chunks), "elapsed_s": round(time.time() - t0, 1)}
 
 
 # ---- Subtitle Builder & Lossless Soft-Sub Mux ----
@@ -668,11 +898,7 @@ def action_build_and_mux(job):
     font_size = int(job.get("font_size", 64))
     mux_mp4 = bool(job.get("mux_softsub_mp4", True))
     video_path = job.get("video_path", "")
-    start_sec = float(job.get("start_sec", 0.0))
-    duration_sec = float(job.get("duration_sec", 0.0))
 
-    # If video was sliced with start_sec > 0 AND we're muxing the original unsliced video, keep original timestamps.
-    # If input video IS already sliced (start_sec == 0), timestamps start from 0.
     cues = []
     for ch in data["chunks"]:
         if ch.get("skip"):
@@ -723,13 +949,15 @@ def action_build_and_mux(job):
     out_mp4 = ""
     if mux_mp4 and video_path and Path(video_path).exists():
         out_mp4_path = out_dir / f"{stem}.softsub.mp4"
-        # Lossless soft-subtitle mux (mov_text for MP4 compatibility across PotPlayer/VLC/MPC/Windows)
-        cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(video_path), "-i", str(out_srt),
-               "-map", "0:v", "-map", "0:a", "-map", "1:0",
-               "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
-               "-metadata:s:s:0", "language=zho", "-metadata:s:s:0", "title=中文",
-               "-disposition:s:0", "default",
-               str(out_mp4_path)]
+        cmd = [
+            get_ffmpeg_exe(), "-v", "error", "-y",
+            "-i", str(video_path), "-i", str(out_srt),
+            "-map", "0:v", "-map", "0:a", "-map", "1:0",
+            "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
+            "-metadata:s:s:0", "language=zho", "-metadata:s:s:0", "title=中文",
+            "-disposition:s:0", "default",
+            str(out_mp4_path),
+        ]
         run_cmd(cmd)
         out_mp4 = str(out_mp4_path)
 
@@ -742,270 +970,6 @@ def action_build_and_mux(job):
         "cue_count": len(cues),
         "preview": "\n".join(preview_lines),
     }
-
-
-def _probe_duration(video_path: Path) -> float:
-    p = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
-        capture_output=True, text=True,
-    )
-    try:
-        return max(0.0, float(p.stdout.strip()))
-    except Exception:
-        return 0.0
-
-
-def _clean_ocr_terms(lines_with_counts, max_terms=50):
-    """Filter OCR noise (tab numbers, timestamps, prose fragments) and rank clean domain terms."""
-    candidates = {}
-    for raw_line, freq in lines_with_counts.items():
-        # Split on common slide separators
-        parts = re.split(r"[·•|｜/／、，,;；？?！!]+", raw_line)
-        for p in parts:
-            t = p.replace("（", "(").replace("）", ")")
-            t = re.sub(r"\s+", " ", t).strip(" -:：[]【】'\".,!?！？")
-            # Balance parentheses (strip unmatched opening/closing)
-            if t.count("(") > t.count(")"):
-                t = t + ")" if re.search(r"\([A-Za-z0-9#b+\-]+$", t) else t.rstrip("(")
-            elif t.count(")") > t.count("("):
-                t = t.lstrip(")")
-            t = t.strip(" -:")
-            if not t:
-                continue
-            # Skip dialogue/Q&A sentence fragments or ellipsized UI tab names (e.g. "GT...one")
-            if ".." in t or "…" in t:
-                continue
-            if re.search(r"^(问|答|但|因为|所以|如果|就是)[:：]?", t) or re.search(r"[嘛呢吧吗]$", t) or "：" in t:
-                continue
-            alnum = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff#b+\-]", "", t)
-            if len(alnum) < 2:
-                continue
-            if re.fullmatch(r"[\d\s\-_.:/%]+", t):
-                continue
-            digits = sum(c.isdigit() for c in t)
-            if digits > 0 and digits / max(len(alnum), 1) > 0.65 and not re.search(r"[A-G](?:maj|min|m|dim|aug|sus|add)?\d", t):
-                continue
-            cjk = sum("\u4e00" <= c <= "\u9fff" for c in t)
-            if cjk > 10 or len(t) > 32:
-                continue
-            # Deduplicate ignoring spaces & case (e.g. DorianLine vs DORIAN LINE)
-            key = re.sub(r"\s+", "", t).lower()
-            if key not in candidates:
-                candidates[key] = [t, freq]
-            else:
-                candidates[key][1] += freq
-                # Prefer version with natural spacing & mixed case
-                cur = candidates[key][0]
-                if (" " in t and " " not in cur) or (any(c.islower() for c in t) and cur.isupper()):
-                    candidates[key][0] = t
-
-    def score(item):
-        term, freq = item
-        has_eng = bool(re.search(r"[A-Za-z]{2,}", term))
-        has_chord = bool(re.search(r"\b[A-G][b#]?(?:maj|min|m|dim|aug|sus|add)?\d", term))
-        return (freq * 2.0) + (2.5 if has_chord else 0.0) + (1.5 if has_eng else 0.0)
-
-    ranked = sorted(candidates.values(), key=score, reverse=True)
-    return [t for t, _ in ranked[:max_terms]]
-
-
-def action_extract_glossary(job):
-    import numpy as np
-    from PIL import Image
-
-    video = Path(job["video_path"])
-    work_dir = Path(job["work_dir"])
-    slides_dir = work_dir / "slides_auto"
-    slides_dir.mkdir(parents=True, exist_ok=True)
-    cache_file = work_dir / "glossary_auto.json"
-
-    engine = job.get("engine", "local_ocr")  # "local_ocr" or "vlm_sheets"
-    max_frames = int(job.get("max_frames", 24))
-    max_terms = int(job.get("max_terms", 50))
-    start_sec = float(job.get("start_sec", 0.0))
-    duration_sec = float(job.get("duration_sec", 0.0))
-    skip_cached = bool(job.get("skip_if_cached", True))
-
-    if skip_cached and cache_file.exists():
-        cached = json.loads(cache_file.read_text(encoding="utf-8"))
-        if cached.get("engine") == engine and cached.get("max_frames") == max_frames:
-            print(f"[AutoSub] Using cached auto glossary ({len(cached.get('terms', []))} terms)", flush=True)
-            return cached
-
-    total_dur = _probe_duration(video)
-    span = duration_sec if duration_sec > 0 else max(total_dur - start_sec, 10.0)
-    n_samples = max(4, min(max_frames, int(span / 10) + 1))
-    times = [start_sec + span * (i + 0.5) / n_samples for i in range(n_samples)]
-
-    t0 = time.time()
-    frame_paths = []
-    for idx, ts in enumerate(times):
-        out_jpg = slides_dir / f"kf_{idx:03d}.jpg"
-        subprocess.run(
-            ["ffmpeg", "-v", "error", "-y", "-ss", f"{ts:.2f}", "-i", str(video),
-             "-vframes", "1", "-vf", "scale=1280:-1", "-q:v", "4", str(out_jpg)],
-            check=False,
-        )
-        if out_jpg.exists() and out_jpg.stat().st_size > 1000:
-            frame_paths.append(out_jpg)
-
-    # Deduplicate frames using top 75% grayscale thumbnail
-    kept = []
-    vecs = []
-    for fp in frame_paths:
-        img = Image.open(fp).convert("L")
-        w, h = img.size
-        crop = img.crop((0, 0, w, int(h * 0.75))).resize((64, 36))
-        v = np.asarray(crop, dtype=np.float32)
-        if not vecs or min(float(np.mean(np.abs(v - pv))) for pv in vecs) > 8.0:
-            kept.append(fp)
-            vecs.append(v)
-
-    print(f"[AutoSub] Sampled {len(frame_paths)} frames -> {len(kept)} unique slides ({time.time() - t0:.1f}s)", flush=True)
-
-    terms = []
-    sheet_paths = []
-    if engine == "local_ocr":
-        from rapidocr_onnxruntime import RapidOCR
-        ocr = RapidOCR()
-        counts = {}
-        for fp in kept:
-            res, _ = ocr(str(fp))
-            if not res:
-                continue
-            seen_in_frame = set()
-            for item in res:
-                text = str(item[1]).strip()
-                conf = float(item[2]) if len(item) > 2 else 1.0
-                if conf < 0.72 or not text:
-                    continue
-                if text not in seen_in_frame:
-                    counts[text] = counts.get(text, 0) + 1
-                    seen_in_frame.add(text)
-        terms = _clean_ocr_terms(counts, max_terms=max_terms)
-        print(f"[AutoSub] RapidOCR extracted {len(terms)} terms in {time.time() - t0:.1f}s", flush=True)
-    else:
-        # Build 3x3 contact sheets for VLM API calls
-        per_sheet = 9
-        for si in range(0, len(kept), per_sheet):
-            batch = kept[si:si + per_sheet]
-            cols, rows = 3, (len(batch) + 2) // 3
-            tw, th = 640, 360
-            canvas = Image.new("RGB", (cols * tw, rows * th), (0, 0, 0))
-            for k, fp in enumerate(batch):
-                im = Image.open(fp).convert("RGB").resize((tw, th))
-                canvas.paste(im, ((k % cols) * tw, (k // cols) * th))
-            sp = slides_dir / f"vlm_sheet_{si // per_sheet + 1}.jpg"
-            canvas.save(sp, quality=85)
-            sheet_paths.append(str(sp))
-
-    out = {
-        "engine": engine,
-        "max_frames": max_frames,
-        "sampled_frames": len(frame_paths),
-        "unique_slides": len(kept),
-        "terms": terms,
-        "glossary": ", ".join(terms),
-        "sheet_paths": sheet_paths,
-    }
-    cache_file.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-    return out
-
-
-def _basic_clean_worker(text: str, glossary: str) -> str:
-    t = text.strip()
-    t = re.sub(r"\bO\s+K\b", "OK", t, flags=re.I)
-    t = re.sub(r"([你我他它就这那是在的啊嗯呃])\1{2,}", r"\1", t)
-    terms = [w.strip() for w in re.split(r"[,，\n]+", glossary or "") if w.strip()]
-    eng_terms = sorted({w for w in terms if re.search(r"[A-Za-z]", w) and len(w) >= 3}, key=len, reverse=True)
-    for term in eng_terms:
-        pat = re.compile(r"(?<![A-Za-z])" + re.escape(term) + r"(?![A-Za-z])", re.I)
-        t = pat.sub(term, t)
-    t = re.sub(r"\s+([，。！？；：、])", r"\1", t)
-    t = re.sub(r"([，。！？；：、])\s+(?=[\u4e00-\u9fff])", r"\1", t)
-    return t.strip()
-
-
-def action_local_llm_proofread(job):
-    """Run direct local HuggingFace LLM inference from ComfyUI models/LLM/ (no server/port needed)."""
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    model_path = Path(job["model_path"])
-    if not model_path.exists():
-        raise FileNotFoundError(f"Local LLM model not found: {model_path}")
-
-    raw_data = json.loads(Path(job["raw_json"]).read_text(encoding="utf-8"))
-    out_json = Path(job["out_json"])
-    glossary = job.get("glossary", "")
-    system_prompt = job.get("system_prompt", "")
-    batch_chunks = int(job.get("batch_chunks", 10))
-    chunks = [dict(c) for c in raw_data["chunks"]]
-
-    t0 = time.time()
-    fast_path = _ensure_fast_local_model(str(model_path))
-    print(f"[AutoSub] Loading local LLM from {fast_path} ...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(fast_path, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        fast_path,
-        dtype="auto",
-        device_map="auto",
-        trust_remote_code=True,
-    )
-    model.eval()
-    print(f"[AutoSub] Local LLM loaded in {time.time() - t0:.1f}s", flush=True)
-
-    for i in range(0, len(chunks), batch_chunks):
-        sub = chunks[i:i + batch_chunks]
-        req_map = {str(i + k): c["text"] for k, c in enumerate(sub)}
-        user_msg = f"【领域术语表】\n{glossary}\n\n【待校对 JSON】\n{json.dumps(req_map, ensure_ascii=False, indent=2)}"
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_msg},
-        ]
-        try:
-            try:
-                prompt_text = tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
-                )
-            except TypeError:
-                prompt_text = tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
-                )
-            inputs = tokenizer([prompt_text], return_tensors="pt").to(model.device)
-            with torch.inference_mode():
-                gen_ids = model.generate(
-                    **inputs,
-                    max_new_tokens=2048,
-                    do_sample=False,
-                    pad_token_id=tokenizer.eos_token_id,
-                )
-            new_tokens = gen_ids[0][inputs["input_ids"].shape[1]:]
-            content = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-            # Strip any <think>...</think> block if present
-            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
-            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.S)
-            json_str = m.group(1) if m else (re.search(r"\{.*\}", content, re.S).group(0) if re.search(r"\{.*\}", content, re.S) else content)
-            fixed_map = json.loads(json_str)
-            for k, c in enumerate(sub):
-                c["raw_text"] = c["text"]
-                cand = fixed_map.get(str(i + k))
-                c["text"] = cand.strip() if isinstance(cand, str) and cand.strip() else _basic_clean_worker(c["text"], glossary)
-            print(f"[AutoSub] Local LLM proofread {min(i + batch_chunks, len(chunks))}/{len(chunks)}", flush=True)
-        except Exception as ex:
-            print(f"[AutoSub] WARNING: Local LLM batch {i} failed ({ex}), falling back to basic_clean", flush=True)
-            for c in sub:
-                c["raw_text"] = c["text"]
-                c["text"] = _basic_clean_worker(c["text"], glossary)
-
-    del model
-    torch.cuda.empty_cache()
-
-    out_data = {"info": dict(raw_data.get("info", {}), proofread_mode=f"local_model:{model_path.name}"), "chunks": chunks}
-    out_json.write_text(json.dumps(out_data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"out_json": str(out_json), "chunks": len(chunks), "elapsed_s": round(time.time() - t0, 1)}
 
 
 def main():

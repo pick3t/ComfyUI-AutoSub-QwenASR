@@ -6,4 +6,5 @@ silero-vad
 soundfile
 rapidocr-onnxruntime
 accelerate
-modelscope
+imageio-ffmpeg
+triton-windows; sys_platform == "win32"
