@@ -242,8 +242,10 @@ class AutoSubVideoInput:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "video": (_list_input_videos(), {
-                    "tooltip": "从 ComfyUI input/ 目录选择视频；超大视频请点下方 Browse Local Video 按钮直接选本地文件（不走 100MB 上传限制）",
+                "video_path": ("STRING", {
+                    "default": "pilot_5min.mp4",
+                    "multiline": False,
+                    "tooltip": "点击此栏直接打开本地文件选择框（无大小限制、不复制视频）",
                 }),
                 "output_subdir": ("STRING", {"default": "autosub", "multiline": False}),
                 "start_sec": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 86400.0, "step": 1.0}),
@@ -252,14 +254,7 @@ class AutoSubVideoInput:
                     "tooltip": "0 表示处理整部视频；填 330 可只测前 5.5 分钟",
                 }),
                 "skip_if_cached": ("BOOLEAN", {"default": True}),
-            },
-            "optional": {
-                "custom_video_path": ("STRING", {
-                    "default": "",
-                    "multiline": False,
-                    "tooltip": "点下方 Browse Local Video 按钮选择任意大小本地视频（2GB/20GB 无限制且不复制），留空则使用上面 input 下拉框",
-                }),
-            },
+            }
         }
 
     RETURN_TYPES = ("AUTOSUB_JOB", "STRING")
@@ -268,31 +263,18 @@ class AutoSubVideoInput:
     CATEGORY = "AutoSub/Qwen3-ASR"
 
     @classmethod
-    def IS_CHANGED(cls, video, output_subdir, start_sec, duration_sec, skip_if_cached, custom_video_path=""):
-        target = custom_video_path.strip() if custom_video_path and custom_video_path.strip() else video
+    def IS_CHANGED(cls, video_path, output_subdir, start_sec, duration_sec, skip_if_cached):
         try:
-            p = resolve_input_video(target)
+            p = resolve_input_video(video_path)
             if os.path.exists(p):
                 return f"{p}:{os.path.getmtime(p)}:{start_sec}:{duration_sec}"
         except Exception:
             pass
-        return f"{target}:{start_sec}:{duration_sec}"
+        return f"{video_path}:{start_sec}:{duration_sec}"
 
-    @classmethod
-    def VALIDATE_INPUTS(cls, video="", custom_video_path="", **kwargs):
-        if custom_video_path and custom_video_path.strip():
-            return True
-        if folder_paths is not None and video:
-            if folder_paths.exists_annotated_filepath(video):
-                return True
-            cand = Path(folder_paths.get_input_directory()) / video
-            if cand.exists():
-                return True
-        return True
-
-    def run(self, video, output_subdir, start_sec, duration_sec, skip_if_cached, custom_video_path=""):
-        chosen = custom_video_path.strip() if (custom_video_path and custom_video_path.strip()) else video
-        if not custom_video_path.strip() and folder_paths is not None and folder_paths.exists_annotated_filepath(chosen):
+    def run(self, video_path, output_subdir, start_sec, duration_sec, skip_if_cached):
+        chosen = (video_path or "").strip()
+        if folder_paths is not None and chosen and folder_paths.exists_annotated_filepath(chosen):
             resolved_host = folder_paths.get_annotated_filepath(chosen)
         else:
             resolved_host = resolve_input_video(chosen)
